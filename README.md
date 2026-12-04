@@ -6,6 +6,8 @@ Linux 下的玄派 创世魔方 MetaCube 顶部灯环控制工具，提供命令
 
 > 目前仅在 **玄派 MetaCube 8845HS** 上验证。其他使用 Bitland MIFS 接口的机型可能兼容，但未测试。
 
+![MetaCube 灯环 Web UI](docs/ui.png)
+
 ## 功能
 
 - 读取灯环当前状态
@@ -241,7 +243,8 @@ metacube-rgb/
 ├── install-root.sh
 ├── 70-metacube-mifs.rules
 └── docs/
-    └── PROTOCOL.md       # MIFS 报文格式
+    ├── PROTOCOL.md       # MIFS 报文格式
+    └── ui.png            # Web UI 截图
 ```
 
 ## 说明
