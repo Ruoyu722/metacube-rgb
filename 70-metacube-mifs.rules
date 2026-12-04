@@ -1,0 +1,2 @@
+# metacube group covers SSH and remote sessions; uaccess covers the local seat.
+SUBSYSTEM=="misc", KERNEL=="mifs", MODE="0660", GROUP="metacube", TAG+="uaccess"

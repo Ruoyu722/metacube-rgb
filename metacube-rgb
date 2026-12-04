@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Control the top light ring of the Xuanpai MetaCube (MIFS function 15).
+
+Payload layout, recovered from the vendor app (玄机中枢.dll):
+    [0]  mode       0 freeze, 1 off, 2 breathing, 3 solid, 4 flow, 5 close
+    [1]  count      number of color zones, 1..6 (0 or >6 = off)
+    [2..19]         six flat RGB triples in ring order, unused zones 00 00 00
+    [20] brightness 0..255 (vendor slider 0..10 -> value*26, clamped)
+    [21] spin speed 0..10
+    [22] direction  0 clockwise, 1 anticlockwise
+    [23] cycle color 0..11
+    [24] gradient   0 off, 1 on
+    [25..27] unused
+
+Usage:
+    metacube-rgb status
+    metacube-rgb color <RRGGBB | r g b>       # zone 1
+    metacube-rgb zone <1-6> <RRGGBB>          # any zone
+    metacube-rgb effect <0-5>
+    metacube-rgb extent <0-6>                 # same as the count byte
+    metacube-rgb bright <0-255 | N%>
+    metacube-rgb speed <0-10>
+    metacube-rgb dir <cw|ccw>
+    metacube-rgb gradient <on|off>
+    metacube-rgb cycle <0-11>
+    metacube-rgb solid | breath | flow [zones] [speed] | off
+    metacube-rgb raw <56 hex chars>
+"""
+import sys
+
+DEV = "/dev/mifs"
+GET, SET = 0xFA, 0xFB
+BLOCK = 28
+
+MODE_NAMES = {0: "freeze/定格", 1: "off/关", 2: "breathing/呼吸",
+              3: "solid/常亮", 4: "flow/流光", 5: "close/关闭"}
+DIR_NAMES = {0: "cw/顺时针", 1: "ccw/逆时针"}
+
+
+def _invoke(op: int, func: int, payload: bytes = b"") -> bytes:
+    pkt = bytearray(32)
+    pkt[1] = op
+    pkt[3] = func
+    pkt[4:4 + len(payload)] = payload
+    try:
+        with open(DEV, "wb", buffering=0) as w:
+            w.write(bytes(pkt))
+        with open(DEV, "rb", buffering=0) as r:
+            return r.read(32)
+    except FileNotFoundError:
+        sys.exit(f"{DEV} not found: load the mifs_raw module first")
+    except PermissionError:
+        sys.exit(f"{DEV} needs root or the uaccess udev rule (see install-root.sh)")
+
+
+def read_block() -> bytearray:
+    return bytearray(_invoke(GET, 15)[4:4 + BLOCK])
+
+
+def write_block(data: bytes) -> bytearray:
+    if len(data) != BLOCK:
+        sys.exit(f"block must be {BLOCK} bytes")
+    _invoke(SET, 15, bytes(data))
+    back = read_block()
+    if bytes(back) != bytes(data):
+        print("warning: firmware readback differs from what was written", file=sys.stderr)
+    return back
+
+
+def zone_rgb(data, n):
+    off = 2 + 3 * (n - 1)
+    return data[off], data[off + 1], data[off + 2]
+
+
+def describe(data) -> str:
+    mode, count = data[0], data[1]
+    head = (f"mode {mode} ({MODE_NAMES.get(mode, '?')}), colors {count}, "
+            f"brightness {data[20]}, speed {data[21]}, "
+            f"dir {DIR_NAMES.get(data[22], data[22])}, "
+            f"gradient {'on' if data[24] else 'off'}, cycle {data[23]}")
+    zones = "  ".join(
+        f"z{i + 1} #{data[2 + 3 * i]:02x}{data[3 + 3 * i]:02x}{data[4 + 3 * i]:02x}"
+        for i in range(6))
+    return head + "\n  " + zones
+
+
+def parse_color(args):
+    if len(args) == 1:
+        s = args[0].strip().lstrip("#")
+        if s.lower().startswith("0x"):
+            s = s[2:]
+        if len(s) != 6:
+            sys.exit("color must be RRGGBB or three 0-255 values")
+        try:
+            r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+        except ValueError:
+            sys.exit("invalid hex color")
+    elif len(args) == 3:
+        try:
+            r, g, b = (int(x, 0) for x in args)
+        except ValueError:
+            sys.exit("invalid color value")
+    else:
+        sys.exit("color must be RRGGBB or three 0-255 values")
+    if not all(0 <= v <= 255 for v in (r, g, b)):
+        sys.exit("color values must be 0-255")
+    return r, g, b
+
+
+def _byte(s: str, lo: int, hi: int, name: str) -> int:
+    try:
+        v = int(s, 0)
+    except ValueError:
+        sys.exit(f"{name} must be {lo}..{hi}")
+    if not lo <= v <= hi:
+        sys.exit(f"{name} must be {lo}..{hi}")
+    return v
+
+
+def parse_bright(s: str) -> int:
+    if s.endswith("%"):
+        try:
+            v = round(float(s[:-1]) * 255 / 100)
+        except ValueError:
+            sys.exit("brightness percent must be 0..100")
+    else:
+        try:
+            v = int(s, 0)
+        except ValueError:
+            sys.exit("brightness must be 0..255 or N%")
+    if not 0 <= v <= 255:
+        sys.exit("brightness must be 0..255 or 0..100%")
+    return v
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+
+    cmd = argv[0]
+    cur = read_block()
+
+    if cmd in ("status", "show"):
+        print(describe(cur))
+        print("raw:", cur.hex(" "))
+        return 0
+
+    if cmd == "color":
+        r, g, b = parse_color(argv[1:])
+        cur[2], cur[3], cur[4] = r, g, b
+    elif cmd == "zone":
+        if len(argv) < 3:
+            sys.exit("usage: zone <1-6> <RRGGBB>")
+        n = _byte(argv[1], 1, 6, "zone")
+        r, g, b = parse_color(argv[2:3])
+        off = 2 + 3 * (n - 1)
+        cur[off], cur[off + 1], cur[off + 2] = r, g, b
+    elif cmd == "effect":
+        cur[0] = _byte(argv[1], 0, 5, "effect")
+    elif cmd in ("extent", "sub", "count"):
+        cur[1] = _byte(argv[1], 0, 6, "count")
+    elif cmd == "bright":
+        cur[20] = parse_bright(argv[1])
+    elif cmd == "speed":
+        cur[21] = _byte(argv[1], 0, 10, "speed")
+    elif cmd == "dir":
+        d = argv[1].lower()
+        if d in ("cw", "clockwise", "0"):
+            cur[22] = 0
+        elif d in ("ccw", "anticlockwise", "counterclockwise", "1"):
+            cur[22] = 1
+        else:
+            sys.exit("dir must be cw or ccw")
+    elif cmd == "gradient":
+        g = argv[1].lower()
+        if g in ("on", "1", "true", "yes"):
+            cur[24] = 1
+        elif g in ("off", "0", "false", "no"):
+            cur[24] = 0
+        else:
+            sys.exit("gradient must be on or off")
+    elif cmd == "cycle":
+        cur[23] = _byte(argv[1], 0, 11, "cycle")
+    elif cmd in ("solid", "static", "breath", "off", "close"):
+        cur[0] = {"solid": 3, "static": 3, "breath": 2,
+                  "off": 5, "close": 5}[cmd]
+    elif cmd == "flow":
+        zones = int(argv[1], 0) if len(argv) > 1 else (cur[1] if 1 <= cur[1] <= 6 else 5)
+        if not 1 <= zones <= 6:
+            sys.exit("flow zones must be 1-6")
+        cur[0], cur[1] = 4, zones
+        if len(argv) > 2:
+            cur[21] = _byte(argv[2], 0, 10, "speed")
+    elif cmd == "raw":
+        raw = bytes.fromhex("".join(argv[1:]))
+        if len(raw) != BLOCK:
+            sys.exit(f"raw needs {BLOCK} bytes")
+        cur = bytearray(raw)
+    else:
+        sys.exit(f"unknown command: {cmd}")
+
+    back = write_block(cur)
+    print(describe(back))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

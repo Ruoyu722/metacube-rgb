@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Local web color-wheel UI for the top light ring (MIFS function 15).
+
+Payload layout (decoded from the vendor app):
+    [0] mode, [1] color count 1..6, [2..19] six RGB triples,
+    [20] brightness 0..255, [21] spin speed 0..10, [22] direction,
+    [23] cycle color, [24] gradient on/off.
+
+Runs a tiny stdlib HTTP server on 127.0.0.1 and talks to /dev/mifs.
+The udev uaccess rule lets the local user access it; otherwise use sudo.
+
+    metacube-rgb-ui [port]          # default port 8765
+    sudo metacube-rgb-ui [port]     # if /dev/mifs needs root
+    then open http://127.0.0.1:8765
+"""
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DEV = "/dev/mifs"
+GET, SET = 0xFA, 0xFB
+BLOCK = 28
+LOCK = threading.Lock()
+
+# Known-good factory block captured before the palette experiments:
+# breathing, full ring, #50dcfa, brightness 255, speed 2.
+DEFAULT_BLOCK = bytes.fromhex(
+    "02 01 50 dc fa 00 00 00 30 ff 00 ff bb 00 22 66 "
+    "ff 00 00 00 ff 02 00 00 00 00 00 00"
+)
+
+
+def _invoke(op: int, func: int, payload: bytes = b"") -> bytes:
+    pkt = bytearray(32)
+    pkt[1] = op
+    pkt[3] = func
+    pkt[4:4 + len(payload)] = payload
+    with open(DEV, "wb", buffering=0) as w:
+        w.write(bytes(pkt))
+    with open(DEV, "rb", buffering=0) as r:
+        return r.read(32)
+
+
+def read_block() -> bytearray:
+    return bytearray(_invoke(GET, 15)[4:4 + BLOCK])
+
+
+def write_block(data: bytes) -> bytearray:
+    _invoke(SET, 15, bytes(data))
+    return read_block()
+
+
+def state_dict(raw: bytearray) -> dict:
+    return {
+        "mode": raw[0],
+        "count": raw[1],
+        "colors": [list(raw[2 + 3 * i:5 + 3 * i]) for i in range(6)],
+        "brightness": raw[20],
+        "speed": raw[21],
+        "dir": raw[22],
+        "gradient": raw[24],
+        "raw": raw.hex(" "),
+    }
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MetaCube 灯环控制</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#0d0f12; color:#e8eaed; font-family:system-ui,"Noto Sans SC",sans-serif; }
+  .card { background:#161a20; border:1px solid #242a33; border-radius:20px;
+          padding:24px 26px 20px; box-shadow:0 18px 50px rgba(0,0,0,.45);
+          width:min(94vw,460px); }
+  h1 { font-size:16px; font-weight:600; margin:0 0 4px; letter-spacing:.5px; }
+  .sub { font-size:12px; color:#8a93a3; margin-bottom:16px; }
+  .wheel-wrap { position:relative; width:100%; aspect-ratio:1; max-width:280px;
+                margin:0 auto 12px; }
+  canvas { width:100%; height:100%; border-radius:50%; cursor:crosshair;
+           touch-action:none; box-shadow:0 0 0 6px #1d222b, 0 10px 30px rgba(0,0,0,.5); }
+  .marker { position:absolute; width:16px; height:16px; border:2px solid #fff;
+            border-radius:50%; transform:translate(-50%,-50%); pointer-events:none;
+            box-shadow:0 0 6px rgba(0,0,0,.7); }
+  .readout { display:flex; align-items:center; justify-content:center; gap:10px;
+             margin-bottom:14px; }
+  .swatch { width:22px; height:22px; border-radius:7px; border:1px solid #ffffff22; }
+  .hex { font-family:ui-monospace,monospace; font-size:15px; letter-spacing:.5px; }
+  .row { display:flex; gap:8px; margin-bottom:10px; }
+  button { flex:1; padding:10px 0; font-size:13px; border-radius:11px;
+           border:1px solid #2a313c; background:#1c222b; color:#cfd6e1;
+           cursor:pointer; transition:.15s; }
+  button:hover { background:#232b36; }
+  button.active { background:#2f6df6; border-color:#2f6df6; color:#fff; }
+  .zones { display:none; gap:8px; margin-bottom:10px; }
+  .zones.show { display:flex; }
+  .zones button { padding:8px 0; font-size:12px; }
+  .chips { display:flex; gap:8px; justify-content:center; margin-bottom:12px; }
+  .chip { width:42px; height:42px; border-radius:12px; border:2px solid #2a313c;
+          cursor:pointer; transition:.15s; }
+  .chip.active { border-color:#2f6df6; box-shadow:0 0 0 3px #2f6df633; }
+  .chip.dim { opacity:.25; cursor:default; }
+  .slider-row { display:flex; align-items:center; gap:10px; margin-bottom:9px;
+                font-size:12px; color:#8a93a3; }
+  .slider-row span.k { width:28px; flex:none; }
+  .slider-row .val { width:34px; text-align:right; flex:none;
+                     font-family:ui-monospace,monospace; color:#cfd6e1; }
+  input[type=range] { flex:1; accent-color:#2f6df6; }
+  .toast { position:fixed; left:50%; bottom:26px; transform:translateX(-50%);
+           background:#8b1d1d; color:#fff; padding:9px 16px; border-radius:10px;
+           font-size:12px; opacity:0; transition:.25s; pointer-events:none; }
+  .toast.show { opacity:1; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>MetaCube 顶部灯环</h1>
+  <div class="sub">点选分段后拖色环调色 · 改动实时生效</div>
+  <div class="wheel-wrap">
+    <canvas id="wheel" width="360" height="360"></canvas>
+    <div class="marker" id="marker"></div>
+  </div>
+  <div class="readout">
+    <div class="swatch" id="swatch"></div>
+    <div class="hex" id="hex">#50dcfa</div>
+  </div>
+  <div class="chips" id="chips"></div>
+  <div class="row" id="modes">
+    <button data-mode="solid">常亮</button>
+    <button data-mode="breath">呼吸</button>
+    <button data-mode="flow">流光</button>
+  </div>
+  <div class="row zones" id="zones"></div>
+  <div class="slider-row"><span class="k">亮度</span>
+    <input type="range" id="bright" min="0" max="255" step="1">
+    <span class="val" id="brightVal">255</span></div>
+  <div class="slider-row"><span class="k">速度</span>
+    <input type="range" id="spd" min="0" max="10" step="1">
+    <span class="val" id="spdVal">2</span></div>
+  <div class="row">
+    <button id="dir">方向 顺时针</button>
+    <button id="grad">渐变 关</button>
+  </div>
+  <div class="row">
+    <button id="off">关灯</button>
+    <button id="refresh">读取</button>
+    <button id="reset">恢复默认</button>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const SIZE = 360;
+const canvas = document.getElementById('wheel');
+const ctx = canvas.getContext('2d');
+const marker = document.getElementById('marker');
+const hexEl = document.getElementById('hex');
+const swatch = document.getElementById('swatch');
+const toastEl = document.getElementById('toast');
+const zonesEl = document.getElementById('zones');
+const chipsEl = document.getElementById('chips');
+const brightEl = document.getElementById('bright');
+const brightVal = document.getElementById('brightVal');
+const spdEl = document.getElementById('spd');
+const spdVal = document.getElementById('spdVal');
+const dirBtn = document.getElementById('dir');
+const gradBtn = document.getElementById('grad');
+
+let mode = 2, count = 1, sel = 0;
+let colors = [[0x50,0xdc,0xfa],[0,0,0],[0x30,0xff,0],[0xff,0xbb,0],[0x22,0x66,0xff],[0,0,0]];
+let brightness = 255, speed = 2, dir = 0, gradient = 0;
+let dragging = false, timer = null, toastTimer = null;
+
+function hsv2rgb(h, s, v) {
+  const c = v * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = v - c;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+}
+
+function rgb2hsv(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  let h = 0;
+  if (d) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+  }
+  return [(h * 60 + 360) % 360, max ? d / max : 0, max];
+}
+
+function drawWheel() {
+  const img = ctx.createImageData(SIZE, SIZE);
+  const R = SIZE / 2;
+  for (let y = 0; y < SIZE; y++) {
+    const dy = y - R + 0.5;
+    for (let x = 0; x < SIZE; x++) {
+      const dx = x - R + 0.5;
+      const dist = Math.hypot(dx, dy);
+      const i = (y * SIZE + x) * 4;
+      if (dist > R) { img.data[i + 3] = 0; continue; }
+      const h = (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360;
+      const [r, g, b] = hsv2rgb(h, dist / R, 1);
+      img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function currentColor() { return colors[sel] || [0, 0, 0]; }
+
+function setColorDisplay() {
+  const [r, g, b] = currentColor();
+  const hex = '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
+  hexEl.textContent = hex;
+  swatch.style.background = hex;
+  const [h, s] = rgb2hsv(r, g, b);
+  const rad = h * Math.PI / 180;
+  marker.style.left = (50 + Math.cos(rad) * s * 50) + '%';
+  marker.style.top = (50 + Math.sin(rad) * s * 50) + '%';
+  marker.style.background = hex;
+}
+
+function renderChips() {
+  Array.from(chipsEl.children).forEach((el, i) => {
+    const [r, g, b] = colors[i];
+    el.style.background = 'rgb(' + r + ',' + g + ',' + b + ')';
+    el.classList.toggle('active', i === sel && i < count);
+    el.classList.toggle('dim', i >= count);
+  });
+}
+
+function updateButtons() {
+  document.querySelectorAll('#modes button').forEach(b => {
+    const m = b.dataset.mode;
+    const on = (m === 'solid' && mode === 3) || (m === 'breath' && mode === 2) ||
+               (m === 'flow' && mode === 4);
+    b.classList.toggle('active', on);
+  });
+  document.getElementById('off').classList.toggle('active', mode === 1 || mode === 5);
+  zonesEl.classList.toggle('show', mode >= 2 && mode <= 4);
+  zonesEl.querySelectorAll('button').forEach(b => {
+    b.classList.toggle('active', Number(b.dataset.z) === count);
+  });
+  dirBtn.textContent = '方向 ' + (dir ? '逆时针' : '顺时针');
+  gradBtn.textContent = '渐变 ' + (gradient ? '开' : '关');
+  gradBtn.classList.toggle('active', gradient === 1);
+  brightEl.value = brightness;
+  brightVal.textContent = brightness;
+  spdEl.value = speed;
+  spdVal.textContent = speed;
+}
+
+function renderAll() {
+  renderChips();
+  setColorDisplay();
+  updateButtons();
+}
+
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+}
+
+function applyNow() {
+  return fetch('/api/apply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode, count, colors, brightness, speed, dir, gradient })
+  }).then(res => res.json()).then(res => {
+    if (!res.ok) throw new Error(res.error || '写入失败');
+    if (res.mismatch) toast('写入后读回不一致');
+  }).catch(err => toast(err.message || '写入失败'));
+}
+
+function scheduleApply() {
+  clearTimeout(timer);
+  timer = setTimeout(applyNow, 120);
+}
+
+function syncState(st) {
+  mode = st.mode;
+  count = st.count;
+  colors = st.colors.map(c => c.slice());
+  brightness = st.brightness;
+  speed = st.speed;
+  dir = st.dir;
+  gradient = st.gradient;
+  sel = Math.min(sel, Math.max(0, count - 1));
+  renderAll();
+}
+
+function setMode(m) {
+  if (m === 'off') { mode = 5; }
+  else if (m === 'solid') { mode = 3; }
+  else if (m === 'breath') { mode = 2; }
+  else if (m === 'flow') { mode = 4; }
+  if (count < 1) { count = 1; sel = 0; }
+  renderAll();
+  applyNow();
+}
+
+function pick(ev) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) / rect.width * SIZE;
+  const y = (ev.clientY - rect.top) / rect.height * SIZE;
+  let dx = x - SIZE / 2, dy = y - SIZE / 2;
+  const dist = Math.hypot(dx, dy) || 1;
+  const R = SIZE / 2;
+  if (dist > R) { dx *= R / dist; dy *= R / dist; }
+  const h = (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360;
+  const s = Math.min(dist, R) / R;
+  colors[sel] = hsv2rgb(h, s, 1);
+  renderChips();
+  setColorDisplay();
+  scheduleApply();
+}
+
+canvas.addEventListener('pointerdown', ev => {
+  dragging = true;
+  try { canvas.setPointerCapture(ev.pointerId); } catch (e) {}
+  pick(ev);
+});
+canvas.addEventListener('pointermove', ev => { if (dragging) pick(ev); });
+canvas.addEventListener('pointerup', () => { dragging = false; });
+canvas.addEventListener('pointercancel', () => { dragging = false; });
+
+for (let i = 0; i < 6; i++) {
+  const el = document.createElement('div');
+  el.className = 'chip';
+  el.title = '第 ' + (i + 1) + ' 段';
+  el.addEventListener('click', () => {
+    if (i >= count) return;
+    sel = i;
+    renderChips();
+    setColorDisplay();
+  });
+  chipsEl.appendChild(el);
+}
+
+for (let z = 1; z <= 6; z++) {
+  const b = document.createElement('button');
+  b.dataset.z = z;
+  b.textContent = z + ' 段';
+  b.addEventListener('click', () => {
+    count = z;
+    sel = Math.min(sel, z - 1);
+    renderAll();
+    applyNow();
+  });
+  zonesEl.appendChild(b);
+}
+
+document.querySelectorAll('#modes button').forEach(b => {
+  b.addEventListener('click', () => setMode(b.dataset.mode));
+});
+document.getElementById('off').addEventListener('click', () => setMode('off'));
+
+brightEl.addEventListener('input', () => {
+  brightness = Number(brightEl.value);
+  brightVal.textContent = brightness;
+  scheduleApply();
+});
+spdEl.addEventListener('input', () => {
+  speed = Number(spdEl.value);
+  spdVal.textContent = speed;
+  scheduleApply();
+});
+dirBtn.addEventListener('click', () => {
+  dir = dir ? 0 : 1;
+  updateButtons();
+  applyNow();
+});
+gradBtn.addEventListener('click', () => {
+  gradient = gradient ? 0 : 1;
+  updateButtons();
+  applyNow();
+});
+document.getElementById('reset').addEventListener('click', () => {
+  fetch('/api/reset', { method: 'POST' }).then(res => {
+    if (!res.ok) throw new Error('reset failed');
+    return res.json();
+  }).then(res => syncState(res.state)).catch(err => toast(err.message));
+});
+document.getElementById('refresh').addEventListener('click', () => {
+  fetch('/api/state').then(res => {
+    if (!res.ok) throw new Error('读取失败');
+    return res.json();
+  }).then(st => {
+    syncState(st);
+    toast('已读取设备状态');
+  }).catch(err => toast(err.message));
+});
+
+drawWheel();
+renderAll();
+fetch('/api/state').then(res => {
+  if (!res.ok) throw new Error('state unavailable');
+  return res.json();
+}).then(syncState).catch(() => toast('读取设备状态失败'));
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code: int, payload: dict) -> None:
+        self._send(code, json.dumps(payload).encode(), "application/json")
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            return
+        if self.path == "/api/state":
+            try:
+                with LOCK:
+                    self._json(200, state_dict(read_block()))
+            except OSError as exc:
+                self._json(503, {"ok": False, "error": str(exc)})
+            return
+        self._json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        if self.path == "/api/reset":
+            try:
+                with LOCK:
+                    back = write_block(DEFAULT_BLOCK)
+                self._json(200, {
+                    "ok": True,
+                    "mismatch": bytes(back) != DEFAULT_BLOCK,
+                    "state": state_dict(back),
+                })
+            except OSError as exc:
+                self._json(503, {"ok": False, "error": str(exc)})
+            return
+        if self.path != "/api/apply":
+            self._json(404, {"ok": False, "error": "not found"})
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            req = json.loads(self.rfile.read(length) or b"{}")
+            mode = int(req["mode"])
+            count = int(req["count"])
+            brightness = int(req["brightness"])
+            speed = int(req["speed"])
+            direction = int(req["dir"])
+            gradient = int(req["gradient"])
+            colors = []
+            for c in req["colors"]:
+                r, g, b = (int(x) for x in c)
+                colors.append((r, g, b))
+            if not 0 <= mode <= 5:
+                raise ValueError("mode must be 0-5")
+            if not 1 <= count <= 6:
+                raise ValueError("count must be 1-6")
+            if len(colors) != 6:
+                raise ValueError("need 6 colors")
+            if not all(0 <= v <= 255 for rgb in colors for v in rgb):
+                raise ValueError("color values must be 0-255")
+            if not 0 <= brightness <= 255:
+                raise ValueError("brightness must be 0-255")
+            if not 0 <= speed <= 10:
+                raise ValueError("speed must be 0-10")
+            if direction not in (0, 1) or gradient not in (0, 1):
+                raise ValueError("dir/gradient must be 0 or 1")
+            with LOCK:
+                cur = read_block()
+                cur[0], cur[1] = mode, count
+                for i, (r, g, b) in enumerate(colors):
+                    cur[2 + 3 * i], cur[3 + 3 * i], cur[4 + 3 * i] = r, g, b
+                cur[20], cur[21], cur[22] = brightness, speed, direction
+                cur[24] = gradient
+                back = write_block(cur)
+            self._json(200, {
+                "ok": True,
+                "mismatch": bytes(back) != bytes(cur),
+                "state": state_dict(back),
+            })
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+            self._json(503, {"ok": False, "error": str(exc)})
+
+
+def main() -> int:
+    port = int(sys.argv[1], 0) if len(sys.argv) > 1 else 8765
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        print(f"cannot bind 127.0.0.1:{port}: {exc}", file=sys.stderr)
+        return 1
+    print(f"open http://127.0.0.1:{port}  (Ctrl-C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
